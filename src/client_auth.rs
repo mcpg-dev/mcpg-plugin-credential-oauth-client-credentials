@@ -584,13 +584,39 @@ impl ClientAuth {
     }
 }
 
-/// Check RFC 8414 authorization server `metadata` against this client:
-/// `token_endpoint_auth_methods_supported` must list `method` (absent, it
-/// means `client_secret_basic` only), and for `private_key_jwt` a published
+/// The well-known suffixes an authorization server metadata URL is built
+/// with: RFC 8414 §3 and OpenID Connect Discovery §4.
+const METADATA_WELL_KNOWN: [&str; 2] = [
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/openid-configuration",
+];
+
+/// The issuer identifier `metadata_url` was built from: the URL without its
+/// well-known segment, whether that segment was inserted after the host
+/// (RFC 8414 §3.1) or appended to the issuer (OpenID Connect Discovery
+/// §4). `None` for a URL in neither form, or with a query or fragment.
+pub(crate) fn issuer_of_metadata_url(metadata_url: &str) -> Option<String> {
+    if metadata_url.contains(['?', '#']) {
+        return None;
+    }
+    METADATA_WELL_KNOWN.iter().find_map(|segment| {
+        let (prefix, rest) = metadata_url.split_once(segment)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{prefix}{rest}"))
+    })
+}
+
+/// Check RFC 8414 authorization server `metadata`, fetched from
+/// `metadata_url`, against this client: its `issuer` must be the one
+/// `metadata_url` names (RFC 8414 §3.3; a trailing `/` aside, as OpenID
+/// Connect Discovery drops it to build the URL; not checked for a URL in
+/// no well-known form), `token_endpoint_auth_methods_supported` must list
+/// `method` (absent, it means `client_secret_basic` only), and for
+/// `private_key_jwt` a published
 /// `token_endpoint_auth_signing_alg_values_supported` must list `alg`.
 /// Returns the metadata's `issuer`.
 pub(crate) fn check_metadata(
     metadata: &Value,
+    metadata_url: &str,
     method: ClientAuthMethod,
     alg: Option<SigningAlg>,
 ) -> Result<String, String> {
@@ -599,6 +625,14 @@ pub(crate) fn check_metadata(
         .and_then(Value::as_str)
         .filter(|i| !i.is_empty())
         .ok_or_else(|| "the authorization server metadata has no `issuer`".to_owned())?;
+    if let Some(expected) = issuer_of_metadata_url(metadata_url)
+        && expected.trim_end_matches('/') != issuer.trim_end_matches('/')
+    {
+        return Err(format!(
+            "the authorization server metadata names issuer {issuer:?}, but metadata_url is \
+             built from {expected:?}; RFC 8414 requires them to match"
+        ));
+    }
     let strings = |name: &str| -> Option<Vec<&str>> {
         metadata
             .get(name)
@@ -791,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn private_key_jwt_rs256_targets_the_token_endpoint_by_default() {
+    fn private_key_jwt_rs256_targets_the_token_endpoint_without_an_issuer() {
         let auth = ClientAuth::compile(&jwt_settings(RSA_PRIV, SigningAlg::Rs256)).unwrap();
         let (request, form) = form_of(&auth, None);
         assert!(request.headers().get("authorization").is_none());
@@ -1045,6 +1079,7 @@ mod tests {
         assert_eq!(
             check_metadata(
                 &metadata,
+                METADATA_URL,
                 ClientAuthMethod::PrivateKeyJwt,
                 Some(SigningAlg::Es256)
             )
@@ -1053,22 +1088,96 @@ mod tests {
         );
         let err = check_metadata(
             &metadata,
+            METADATA_URL,
             ClientAuthMethod::PrivateKeyJwt,
             Some(SigningAlg::Rs256),
         )
         .unwrap_err();
         assert!(err.contains("`RS256`"), "{err}");
-        let err = check_metadata(&metadata, ClientAuthMethod::ClientSecretPost, None).unwrap_err();
+        let err = check_metadata(
+            &metadata,
+            METADATA_URL,
+            ClientAuthMethod::ClientSecretPost,
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("`client_secret_post`"), "{err}");
 
         // Absent, the list means `client_secret_basic` (RFC 8414 §2).
         let bare = json!({ "issuer": "https://auth.example.com" });
-        let err = check_metadata(&bare, ClientAuthMethod::PrivateKeyJwt, None).unwrap_err();
+        let err =
+            check_metadata(&bare, METADATA_URL, ClientAuthMethod::PrivateKeyJwt, None).unwrap_err();
         assert!(
             err.contains("does not list `private_key_jwt`") && err.contains("client_secret_basic"),
             "{err}"
         );
-        assert!(check_metadata(&bare, ClientAuthMethod::ClientSecretBasic, None).is_ok());
-        assert!(check_metadata(&json!({}), ClientAuthMethod::ClientSecretBasic, None).is_err());
+        assert!(
+            check_metadata(
+                &bare,
+                METADATA_URL,
+                ClientAuthMethod::ClientSecretBasic,
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            check_metadata(
+                &json!({}),
+                METADATA_URL,
+                ClientAuthMethod::ClientSecretBasic,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    const METADATA_URL: &str = "https://auth.example.com/.well-known/oauth-authorization-server";
+
+    #[test]
+    fn the_metadata_url_names_its_issuer() {
+        for (url, issuer) in [
+            (METADATA_URL, Some("https://auth.example.com")),
+            (
+                "https://auth.example.com/.well-known/oauth-authorization-server/tenant/1",
+                Some("https://auth.example.com/tenant/1"),
+            ),
+            (
+                "https://idp.example.com/realms/a/.well-known/openid-configuration",
+                Some("https://idp.example.com/realms/a"),
+            ),
+            ("https://auth.example.com/metadata.json", None),
+            (
+                "https://auth.example.com/.well-known/oauth-authorization-server?x=1",
+                None,
+            ),
+        ] {
+            assert_eq!(issuer_of_metadata_url(url).as_deref(), issuer, "{url}");
+        }
+    }
+
+    /// RFC 8414 §3.3: metadata whose `issuer` is not the one its URL was
+    /// built from is refused; a trailing `/` does not count.
+    #[test]
+    fn metadata_for_another_issuer_is_refused() {
+        let check = |issuer: &str, url: &str| {
+            check_metadata(
+                &json!({ "issuer": issuer }),
+                url,
+                ClientAuthMethod::ClientSecretBasic,
+                None,
+            )
+        };
+        let err = check("https://evil.example.com", METADATA_URL).unwrap_err();
+        assert!(err.contains("RFC 8414"), "{err}");
+        assert!(check("https://auth.example.com/", METADATA_URL).is_ok());
+        assert!(
+            check(
+                "https://auth.example.com/other",
+                "https://auth.example.com/.well-known/oauth-authorization-server/tenant"
+            )
+            .is_err()
+        );
+        // A URL in no well-known form names no issuer to compare with.
+        assert!(check("https://evil.example.com", "https://auth.example.com/meta").is_ok());
     }
 }

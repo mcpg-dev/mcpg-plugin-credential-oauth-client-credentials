@@ -34,6 +34,9 @@ backend binding, to own the refresh loop.
   token endpoint URL for servers that expect it.
 - With `metadata_url` set, fetches the RFC 8414 authorization server metadata
   once before the first token request and refuses to request a token unless
+  its `issuer` is the issuer the URL is built from (RFC 8414 §3.3, a trailing
+  `/` aside; a URL in neither the `/.well-known/oauth-authorization-server`
+  nor the `/.well-known/openid-configuration` form is not compared),
   `token_endpoint_auth_methods_supported` lists the configured method (an
   absent list means `client_secret_basic` only) and, for `private_key_jwt`, a
   published `token_endpoint_auth_signing_alg_values_supported` lists the

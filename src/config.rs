@@ -98,7 +98,8 @@ pub struct ProviderConfig {
 
     /// RFC 8414 authorization server metadata URL. When set, the plugin
     /// fetches it before the first token request and refuses to request a
-    /// token unless `token_endpoint_auth_methods_supported` lists the
+    /// token unless its `issuer` is the one a well-known URL is built from
+    /// and `token_endpoint_auth_methods_supported` lists the
     /// configured method (and, for `private_key_jwt`, a published
     /// `token_endpoint_auth_signing_alg_values_supported` lists the
     /// algorithm).

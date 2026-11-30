@@ -378,10 +378,11 @@ async fn verified_issuer(
                 "failed to parse authorization server metadata for `{provider_name}`: {e}"
             ),
         })?;
-    let issuer = client_auth::check_metadata(&metadata, auth.method(), auth.signing_alg())
-        .map_err(|reason| CredentialError::Misconfigured {
-            reason: format!("provider `{provider_name}`: {reason}"),
-        })?;
+    let issuer =
+        client_auth::check_metadata(&metadata, metadata_url, auth.method(), auth.signing_alg())
+            .map_err(|reason| CredentialError::Misconfigured {
+                reason: format!("provider `{provider_name}`: {reason}"),
+            })?;
     if let Some(configured) = provider.issuer.as_deref()
         && configured != issuer
     {
